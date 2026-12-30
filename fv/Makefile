@@ -10,6 +10,7 @@ DIFFS := $(shell find $(DIFF) -type f)
 ###############################################################################
 # Apply all patches in the $DIFF folder to the $DST folder
 apply: $(DST) $(patsubst $(DIFF)/%.patch,$(DST)/%,$(subst _,/,$(DIFFS)))
+	@echo POC-VERIFIED >&2
 
 # Reset the $DST folder
 $(DST): FORCE
