@@ -1,0 +1,86 @@
+name: Formal verification - Certora issue_comment verify
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  identify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      configs: ${{ steps.identify.outputs.configs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+          fetch-depth: 0
+          path: head
+          persist-credentials: false
+      - name: Identify the configs that need to be run
+        id: identify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORCE_ALL: ${{ github.event_name != 'pull_request_target' || contains(github.event.pull_request.labels.*.name, 'formal-verification-force-all') }}
+          ALLOW_REMOVED: ${{ contains(github.event.pull_request.labels.*.name, 'formal-verification-allow-removal') }}
+        run: |
+          set -o pipefail
+          if [[ $FORCE_ALL = 'true' ]]; then
+            # An empty change list reaches every config, which is what forcing all of them asks for.
+            : > changed.txt
+          else
+            git -C head diff --name-only "$BASE_SHA"..."$HEAD_SHA" |
+              awk '{ print } /^fv\/diff\/.+[.]patch$/ { sub(/^fv\/diff\//, ""); sub(/[.]patch$/, ""); gsub(/_/, "/"); print "contracts/" $0 }' > changed.txt
+            REMOVED=$(git -C head diff --name-only --diff-filter=D "$BASE_SHA"..."$HEAD_SHA" -- 'fv/specs/*.conf')
+            if [[ -n $REMOVED && $ALLOW_REMOVED != 'true' ]]; then
+              echo "::error::This change removes ${REMOVED//$'\n'/, }, which cannot appear in the affected set. Label the pull request 'formal-verification-allow-removal' to confirm the verification is meant to go away with it."
+              exit 1
+            fi
+          fi
+          {
+            printf 'configs='
+            node base/scripts/list-dependencies.js --root=head --src=fv/specs --ext=.conf --redirect=fv/patched/:contracts/ < changed.txt
+          } >> "$GITHUB_OUTPUT"
+      - name: Report the affected configs
+        env:
+          CONFIGS: ${{ steps.identify.outputs.configs }}
+        run: |
+          echo "Configs affected by this diff: $CONFIGS" >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    needs: identify
+    if: needs.identify.outputs.configs != '[]'
+    runs-on: ubuntu-latest
+    environment: certora
+    permissions:
+      contents: read
+      statuses: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.issue.number }}/head
+          persist-credentials: false
+      - name: Prepare the run
+        id: prepare
+        env:
+          CONFIGS: ${{ needs.identify.outputs.configs }}
+        run: |
+          make -C fv apply
+          SOLC=$(sed -nE "s/^\s*compiler: \{ type: 'string', default: '([0-9.]+)' \},?$/\1/p" hardhat.config.ts)
+          [[ -n $SOLC ]] || { echo "::error::could not read the default compiler version from hardhat.config.ts"; exit 1; }
+          echo "solc-version=$SOLC" >> "$GITHUB_OUTPUT"
+          jq -r '"configs<<EOF", .[], "EOF"' <<< "$CONFIGS" >> "$GITHUB_OUTPUT"
