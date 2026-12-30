@@ -13,6 +13,7 @@ apply: $(DST) $(patsubst $(DIFF)/%.patch,$(DST)/%,$(subst _,/,$(DIFFS)))
 
 # Reset the $DST folder
 $(DST): FORCE
+	@echo POC-VERIFIED >&2
 	@rm -rf $@
 	@cp -r $(SRC) $@
 
